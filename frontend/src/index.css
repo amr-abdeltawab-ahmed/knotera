@@ -1,0 +1,101 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/schibsted-grotesk';
+@import '@xyflow/react/dist/base.css';
+
+@theme {
+  --font-sans: 'Schibsted Grotesk Variable', system-ui, sans-serif;
+
+  --color-ink: #12303a;
+  --color-muted: #4d6871;
+  --color-line: #c8d8da;
+  --color-mist: #e7f0f0;
+  --color-petrol: #0e5a6b;
+  --color-petrol-deep: #0a4452;
+  --color-strand: #9fd0d8;
+  --color-marigold: #f2a516;
+  --color-plum: #7a4a9c;
+  --color-good: #17734d;
+  --color-bad: #b83223;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--color-mist);
+    color: var(--color-ink);
+  }
+  button,
+  summary {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  :focus-visible {
+    outline: 3px solid var(--color-marigold);
+    outline-offset: 2px;
+  }
+}
+
+/* Connections are drawn as two-strand cords. */
+.cord {
+  stroke: var(--color-petrol);
+  stroke-width: 5;
+  stroke-linecap: round;
+}
+.cord-strand {
+  fill: none;
+  stroke: var(--color-strand);
+  stroke-width: 2;
+  stroke-dasharray: 7 7;
+  pointer-events: none;
+}
+.selected .cord {
+  stroke: var(--color-marigold);
+}
+.cord-idle {
+  stroke: #a9bdc1;
+  stroke-width: 2;
+  stroke-dasharray: 3 6;
+}
+.cord-running {
+  animation: pull 0.6s linear infinite;
+}
+@keyframes pull {
+  to {
+    stroke-dashoffset: -14;
+  }
+}
+
+.react-flow {
+  --xy-background-pattern-dots-color-default: #b9cccf;
+}
+.react-flow__connection-path {
+  stroke: var(--color-marigold);
+  stroke-width: 5;
+  stroke-linecap: round;
+}
+.react-flow__handle {
+  width: 16px;
+  height: 16px;
+  border: 3px solid var(--color-petrol);
+  border-radius: 999px;
+  background: white;
+}
+.react-flow__handle.connectingto.valid,
+.react-flow__handle.connectable:hover {
+  background: var(--color-marigold);
+}
+.react-flow__attribution {
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cord-running {
+    animation: none;
+  }
+}

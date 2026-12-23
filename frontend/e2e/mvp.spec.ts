@@ -1,0 +1,381 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const shot = (page: Page, name: string) =>
+  process.env.E2E_OUTPUT ? page.screenshot({ path: `${process.env.E2E_OUTPUT}/${name}.png` }) : undefined
+
+test('build, activate, trigger, and inspect a workflow', async ({ page, request }) => {
+  const target = 'http://knotera-e2e-receiver' // as seen by the app; see run.sh
+  const received = async () => (await request.get('http://localhost:18475/received')).json()
+  const pageErrors: string[] = []
+  page.on('pageerror', (error) => pageErrors.push(String(error)))
+  page.on('console', (message) => {
+    // The browser logs 401 for a signed-out visitor and 422 for an incomplete workflow.
+    if (message.type() === 'error' && !/status of (401|422)/.test(message.text())) pageErrors.push(message.text())
+  })
+
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'Sign in to Knotera' })).toBeVisible()
+  await shot(page, '1-sign-in')
+  await page.getByRole('link', { name: 'Create an account' }).click()
+  await expect(page.getByRole('heading', { name: 'Create your account' })).toBeVisible()
+  await page.getByLabel('Email').fill('ada@example.com')
+  await page.getByLabel('Password').fill('correct horse battery')
+  await page.getByRole('button', { name: 'Create account' }).click()
+
+  // 1. Create a workflow.
+  await expect(page.getByRole('heading', { name: 'Workflows' })).toBeVisible()
+  await shot(page, '2-empty')
+  await page.getByRole('button', { name: 'New workflow' }).click()
+  await page.getByLabel('Name').fill('Alert on large orders')
+  await page.getByRole('button', { name: 'Create workflow' }).click()
+  await expect(page.getByRole('heading', { name: 'Start with a trigger' })).toBeVisible()
+
+  // 2-4. Add steps: by clicking, which connects them, and by dragging, which does not.
+  const steps = page.getByRole('complementary', { name: 'Steps' })
+  const settings = page.getByRole('complementary', { name: 'Step settings' })
+  await steps.getByRole('button', { name: 'Webhook' }).click()
+  await expect(steps.getByRole('button', { name: 'Webhook' })).toBeDisabled()
+  const hook = await settings.getByTestId('webhook-url').innerText()
+  await steps.getByRole('button', { name: 'If / Else' }).click()
+  await settings.getByLabel('Condition').fill('trigger.body.amount > 100')
+  await steps.getByRole('button', { name: 'HTTP Request' }).click()
+  await settings.getByLabel('Name', { exact: true }).fill('Alert the team')
+  await settings.getByLabel('Method').selectOption('POST')
+  await settings.getByLabel('URL').fill(`${target}/large/{{ trigger.body.id }}`)
+  // Create a credential without leaving the editor.
+  await settings.getByRole('button', { name: 'New credential' }).click()
+  const dialog = page.getByRole('dialog', { name: 'New credential' })
+  await dialog.getByLabel('Name', { exact: true }).fill('Alert API key')
+  await dialog.getByLabel('Header').fill('X-API-Key')
+  await dialog.getByLabel('Value').fill('top-secret-key')
+  await shot(page, '9-credential')
+  await dialog.getByRole('button', { name: 'Save credential' }).click()
+  await expect(settings.getByLabel('Authentication')).toHaveValue(/.+/)
+  await settings.getByLabel(/^Body/).fill('{ "amount": "{{ trigger.body.amount }}" }')
+  await expect(page.locator('.react-flow__edge')).toHaveCount(2)
+
+  const canvas = page.locator('.react-flow__pane')
+  await steps.getByRole('button', { name: 'HTTP Request' }).dragTo(canvas, { targetPosition: { x: 480, y: 600 } })
+  await expect(page.locator('.react-flow__node')).toHaveCount(4)
+  await settings.getByLabel('Name', { exact: true }).fill('Log it')
+  await page.waitForTimeout(400) // the view moves to show the new step
+
+  // Turning on an incomplete workflow explains what is missing.
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await expect(page.getByRole('alert')).toContainText('Log it: URL is required')
+  await expect(page.getByRole('alert')).toContainText('Log it: Not connected to the trigger')
+  await shot(page, '3-problems')
+  await settings.getByLabel('URL').fill(`${target}/small`)
+
+  // 5. Connect the nodes visually.
+  const from = page.locator('.react-flow__node[data-id="if_1"] .react-flow__handle[data-handleid="false"]')
+  const to = page.locator('.react-flow__node[data-id="http_2"] .react-flow__handle.target')
+  await from.hover()
+  await page.mouse.down()
+  await to.hover()
+  await page.mouse.up()
+  await expect(page.locator('.react-flow__edge')).toHaveCount(3)
+
+  // A connection that would create a cycle is refused.
+  await page.locator('.react-flow__node[data-id="http_2"] .react-flow__handle.source').hover()
+  await page.mouse.down()
+  await page.locator('.react-flow__node[data-id="if_1"] .react-flow__handle.target').hover()
+  await page.mouse.up()
+  await expect(page.locator('.react-flow__edge')).toHaveCount(3)
+
+  // Leaving with unsaved changes asks first.
+  await page.getByRole('link', { name: 'All workflows' }).click()
+  await expect(page.getByRole('dialog', { name: 'Leave without saving?' })).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel' }).click()
+
+  // 6-7. Save, reload, and activate.
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByRole('status')).toHaveText('Off')
+  await page.reload()
+  await expect(page.locator('.react-flow__node')).toHaveCount(4)
+  await expect(page.locator('.react-flow__edge')).toHaveCount(3)
+  await expect(page.getByRole('status')).toHaveText('Off') // loading is not an edit
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await expect(page.getByRole('status')).toHaveText('On and up to date')
+  await page.locator('.react-flow__node[data-id="http_1"]').click()
+  await expect(settings.getByLabel(/^Body/)).toHaveValue(/trigger\.body\.amount/)
+  // Opening the settings must not cover the selected step.
+  const settingsLeft = (await settings.boundingBox())!.x
+  await expect
+    .poll(async () => {
+      const box = (await page.locator('.react-flow__node[data-id="http_1"]').boundingBox())!
+      return box.x + box.width
+    })
+    .toBeLessThan(settingsLeft)
+  await shot(page, '4-editor')
+
+  // 8-9. Requests run one branch each.
+  const send = async (data: object) => expect((await request.post(hook, { data })).status()).toBe(202)
+  await send({ id: 7, amount: 250 })
+  await expect.poll(received).toEqual([{ method: 'POST', url: '/large/7', body: '{"amount":250}', key: 'top-secret-key' }])
+  await send({ id: 8, amount: 5 })
+  await expect.poll(async () => (await received())[1]?.url).toBe('/small')
+  await send({ id: 9 }) // no amount, so the condition fails
+
+  // 10-11. Inspect the history.
+  await page.getByRole('link', { name: 'History' }).click()
+  const history = page.getByRole('complementary', { name: 'Executions' })
+  const result = page.getByRole('complementary', { name: 'Step result' })
+  await expect(history.getByRole('link')).toHaveCount(3)
+  await expect(history.getByRole('link').first()).toContainText('Failed')
+  await expect(page.getByRole('main').getByRole('alert')).toContainText('If / Else: Condition')
+  await shot(page, '5-failed')
+  await history.getByRole('link').nth(2).click()
+  await expect(page.locator('.react-flow__node[data-id="http_1"]')).toContainText('Succeeded')
+  await expect(page.locator('.react-flow__node[data-id="http_2"]')).toContainText('Skipped')
+  await page.locator('.react-flow__node[data-id="http_1"]').click()
+  await expect(result).toContainText('"delivered": true')
+  await expect(result).toContainText('"amount": 250')
+  await expect(result).toContainText('"key": "[hidden]"')
+  await shot(page, '6-succeeded')
+  await history.getByLabel('Show').selectOption('failed')
+  await expect(history.getByRole('link')).toHaveCount(1)
+
+  await page.getByRole('link', { name: 'All workflows' }).click()
+  await expect(page.getByRole('listitem')).toContainText('Alert on large orders')
+  await shot(page, '7-list')
+  await page.setViewportSize({ width: 390, height: 800 })
+  await page.getByRole('link', { name: 'Alert on large orders' }).click()
+  await expect(page.locator('.react-flow__node')).toHaveCount(4)
+  await page.waitForTimeout(400)
+  await shot(page, '8-phone')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+
+  expect(pageErrors).toEqual([])
+})
+
+test('send an email with a saved account', async ({ page, request }) => {
+  await page.goto('/')
+  await page.getByLabel('Email').fill('ada@example.com') // created by the test above
+  await page.getByLabel('Password').fill('correct horse battery')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+
+  await page.getByRole('link', { name: 'Credentials' }).click()
+  await page.getByRole('button', { name: 'New credential' }).click()
+  const create = page.getByRole('dialog', { name: 'New credential' })
+  await create.getByLabel('Type').selectOption('smtp')
+  await create.getByLabel('Name', { exact: true }).fill('Team mail')
+  await create.getByLabel('Server').fill('knotera-e2e-mail')
+  await create.getByLabel('Port').fill('mail')
+  await create.getByLabel('Encryption').selectOption('None')
+  await create.getByLabel('Send from').fill('Knotera <alerts@example.com>')
+  await create.getByRole('button', { name: 'Save credential' }).click()
+  await expect(create).toContainText('must be a number from 1 to 65535')
+  await create.getByLabel('Port').fill('25')
+  await create.getByRole('button', { name: 'Save credential' }).click()
+
+  // Editing shows saved values; the port was wrong.
+  await page.getByRole('button', { name: 'Edit Team mail' }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit credential' })
+  await expect(edit.getByLabel('Server')).toHaveValue('knotera-e2e-mail')
+  await edit.getByLabel('Port').fill('1025')
+  await edit.getByRole('button', { name: 'Save credential' }).click()
+  await expect(edit).toBeHidden()
+  await shot(page, '10-credentials')
+
+  await page.getByRole('link', { name: 'Workflows' }).click()
+  await page.getByRole('button', { name: 'New workflow' }).click()
+  await page.getByLabel('Name').fill('Email the team')
+  await page.getByRole('button', { name: 'Create workflow' }).click()
+  const steps = page.getByRole('complementary', { name: 'Steps' })
+  const settings = page.getByRole('complementary', { name: 'Step settings' })
+  await steps.getByRole('button', { name: 'Webhook' }).click()
+  const hook = await settings.getByTestId('webhook-url').innerText()
+  await steps.getByRole('button', { name: 'Send Email' }).click()
+  await settings.getByLabel('Email account').selectOption('Team mail')
+  await settings.getByLabel('To', { exact: true }).fill('{{ trigger.body.to }}')
+  await settings.getByLabel('Subject').fill('Order {{ trigger.body.id }} ✓')
+  await settings.getByLabel('Message').fill('Hello,\n\nThe total is {{ trigger.body.total }}.')
+  await shot(page, '11-email')
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await expect(page.getByRole('status')).toHaveText('On and up to date')
+
+  expect((await request.post(hook, { data: { id: 7, to: 'bob@example.com', total: 12.5 } })).status()).toBe(202)
+  const mail = 'http://localhost:18476/api/v1/message/latest'
+  await expect.poll(async () => (await request.get(mail)).status()).toBe(200)
+  const message = await (await request.get(mail)).json()
+  expect(message.Subject).toBe('Order 7 ✓')
+  expect(message.To[0].Address).toBe('bob@example.com')
+  expect(message.From).toMatchObject({ Name: 'Knotera', Address: 'alerts@example.com' })
+  expect(message.Text.replaceAll('\r\n', '\n').trim()).toBe('Hello,\n\nThe total is 12.5.')
+
+  // A credential in use cannot be deleted.
+  await page.getByRole('link', { name: 'All workflows' }).click()
+  await page.getByRole('link', { name: 'Credentials' }).click()
+  await page.getByRole('button', { name: 'Delete Team mail' }).click()
+  await page.getByRole('button', { name: 'Delete credential' }).click()
+  await expect(page.getByRole('alert')).toContainText('Email the team')
+})
+
+test('run by hand, with a switch, a delay, and a schedule', async ({ page }) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', (error) => pageErrors.push(String(error)))
+  await page.goto('/')
+  await page.getByLabel('Email').fill('ada@example.com')
+  await page.getByLabel('Password').fill('correct horse battery')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('button', { name: 'New workflow' }).click()
+  await page.getByLabel('Name').fill('Sort messages')
+  await page.getByRole('button', { name: 'Create workflow' }).click()
+
+  const steps = page.getByRole('complementary', { name: 'Steps' })
+  const settings = page.getByRole('complementary', { name: 'Step settings' })
+  const node = (id: string) => page.locator(`.react-flow__node[data-id="${id}"]`)
+  await steps.getByRole('button', { name: 'Manual' }).click()
+  await expect(page.getByRole('button', { name: 'Turn on' })).toBeHidden()
+  await steps.getByRole('button', { name: 'Switch' }).click()
+  await settings.getByLabel('Value').fill('{{ trigger.body.kind }}')
+  await settings.getByLabel('Case 1').fill('urgent')
+  await settings.getByLabel('Case 2').fill('normal')
+  await expect(node('switch_1').locator('.source')).toHaveCount(3) // two cases and Other
+  await steps.getByRole('button', { name: 'Filter' }).click() // connects to the first free output
+  await settings.getByLabel('Condition').fill('true')
+  await node('switch_1').click()
+  await steps.getByRole('button', { name: 'Delay' }).click()
+  await settings.getByLabel('Wait for').fill('1')
+  await settings.getByLabel('Unit').selectOption('hours')
+  await expect(page.locator('.react-flow__edge')).toHaveCount(3)
+  await page.waitForTimeout(400)
+  await shot(page, '12-switch')
+
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Run once' })
+  await dialog.getByLabel(/Test data/).fill('{ "kind": "normal" }')
+  await dialog.getByRole('button', { name: 'Run', exact: true }).click()
+
+  // The history opens at the new execution, which waits and can be cancelled.
+  await expect(node('delay_1')).toContainText('Waiting')
+  await expect(node('filter_1')).toContainText('Skipped')
+  await expect(page.getByRole('main')).toContainText('Started by hand')
+  await expect(page.getByRole('complementary', { name: 'Executions' }).getByRole('link')).toContainText('Waiting')
+  for (const id of ['manual_1', 'delay_1']) await expect(node(id)).toBeInViewport({ ratio: 0.99 })
+  await shot(page, '13-waiting')
+  await page.getByRole('button', { name: 'Cancel' }).click()
+  await expect(node('delay_1')).toContainText('Cancelled')
+  await page.getByRole('button', { name: 'Run again' }).click()
+  await expect(node('delay_1')).toContainText('Waiting')
+  await expect(page.getByRole('complementary', { name: 'Executions' }).getByRole('link')).toHaveCount(2)
+
+  // Replace the trigger with a schedule.
+  await page.getByRole('link', { name: 'Build' }).click()
+  await node('manual_1').click()
+  await settings.getByRole('button', { name: 'Remove step' }).click()
+  await steps.getByRole('button', { name: 'Schedule' }).click()
+  await settings.getByLabel('Times').fill('0 25 * * *')
+  await settings.getByLabel('Time zone').selectOption('Europe/Berlin')
+  await page.waitForTimeout(400)
+  await node('schedule_1').locator('.source').hover()
+  await page.mouse.down()
+  await node('switch_1').locator('.target').hover()
+  await page.mouse.up()
+  await node('schedule_1').click()
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await expect(settings).toContainText('must be five fields')
+  await settings.getByLabel('Times').fill('30 7 * * 1')
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await expect(settings).toContainText('runs next on')
+  await shot(page, '14-schedule')
+  expect(pageErrors).toEqual([])
+})
+
+test('set up an integration', async ({ page }) => {
+  await page.goto('/')
+  await page.getByLabel('Email').fill('ada@example.com')
+  await page.getByLabel('Password').fill('correct horse battery')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('button', { name: 'New workflow' }).click()
+  await page.getByLabel('Name').fill('Report bugs')
+  await page.getByRole('button', { name: 'Create workflow' }).click()
+
+  const steps = page.getByRole('complementary', { name: 'Steps' })
+  const settings = page.getByRole('complementary', { name: 'Step settings' })
+  await steps.getByRole('button', { name: 'Webhook' }).click()
+  await steps.getByRole('button', { name: 'GitHub Issue' }).click()
+  await settings.getByLabel('Repository').fill('hello-world')
+  await settings.getByLabel('Title').fill('{{ trigger.body.title }}')
+  await steps.getByRole('button', { name: 'Slack' }).click()
+  await settings.getByLabel('Channel').fill('#bugs')
+  await settings.getByLabel('Message').fill('New issue: {{ nodes.github_issue_1.url }}')
+  await settings.getByRole('button', { name: 'New credential' }).click()
+  const dialog = page.getByRole('dialog', { name: 'New credential' })
+  await expect(dialog.getByLabel('Type')).toBeHidden() // only one type fits
+  await dialog.getByLabel('Name', { exact: true }).fill('Team Slack')
+  await dialog.getByLabel('Bot token').fill('my-token')
+  await dialog.getByRole('button', { name: 'Save credential' }).click()
+  await expect(dialog).toContainText('must be a Slack token')
+  await shot(page, '15-slack-credential')
+  await dialog.getByLabel('Bot token').fill('xoxb-for-tests')
+  await dialog.getByRole('button', { name: 'Save credential' }).click()
+  await expect(dialog).toBeHidden()
+  await page.waitForTimeout(400)
+  await shot(page, '16-integrations')
+
+  // Both the missing token and the malformed repository are reported.
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await page.locator('.react-flow__node[data-id="github_issue_1"]').click()
+  await expect(page.locator('.react-flow__node[data-id="github_issue_1"]')).toContainText('Needs attention')
+  await settings.getByRole('button', { name: 'New credential' }).click()
+  await dialog.getByLabel('Name', { exact: true }).fill('Bot token for issues')
+  await dialog.getByLabel('Personal access token').fill('github_pat_for_tests')
+  await dialog.getByRole('button', { name: 'Save credential' }).click()
+  await expect(dialog).toBeHidden()
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await expect(settings).toContainText('must be written as owner/name')
+  await settings.getByLabel('Repository').fill('octocat/hello-world')
+  await page.getByRole('button', { name: 'Turn on' }).click()
+  await expect(page.getByRole('button', { name: 'Turn off' })).toBeVisible()
+})
+
+test('repeat steps for each item, and offer to connect a Google account', async ({ page }) => {
+  await page.goto('/')
+  await page.getByLabel('Email').fill('ada@example.com')
+  await page.getByLabel('Password').fill('correct horse battery')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('button', { name: 'New workflow' }).click()
+  await page.getByLabel('Name').fill('Greet everyone')
+  await page.getByRole('button', { name: 'Create workflow' }).click()
+
+  const steps = page.getByRole('complementary', { name: 'Steps' })
+  const settings = page.getByRole('complementary', { name: 'Step settings' })
+  const node = (id: string) => page.locator(`.react-flow__node[data-id="${id}"]`)
+  await steps.getByRole('button', { name: 'Manual' }).click()
+  await steps.getByRole('button', { name: 'Loop' }).click()
+  await settings.getByLabel('Items').fill('{{ trigger.body.people }}')
+  await steps.getByRole('button', { name: 'Filter' }).click()
+  await expect(settings).toContainText('nodes.loop_1.item')
+  await settings.getByLabel('Condition').fill('nodes.loop_1.item != "Bob"')
+  await steps.getByRole('button', { name: 'Merge' }).click()
+  await page.waitForTimeout(400)
+  await shot(page, '17-loop')
+
+  await page.getByRole('button', { name: 'Run', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Run once' })
+  await dialog.getByLabel(/Test data/).fill('{ "people": ["Ada", "Bob", "Eve"] }')
+  await dialog.getByRole('button', { name: 'Run', exact: true }).click()
+  const item = page.getByLabel('Loop item')
+  await expect(item).toHaveValue('3')
+  await expect(node('merge_1')).toContainText('Succeeded')
+  await item.fill('2')
+  await expect(node('merge_1')).toContainText('Skipped')
+  await shot(page, '18-loop-history')
+
+  await page.getByRole('link', { name: 'Build' }).click()
+  await steps.getByRole('button', { name: 'Gmail' }).click()
+  await settings.getByRole('button', { name: 'New credential' }).click()
+  const create = page.getByRole('dialog', { name: 'New credential' })
+  await expect(create).toContainText('http://localhost:18474/api/oauth/callback')
+  await create.getByLabel('Name', { exact: true }).fill('My Gmail')
+  await create.getByLabel('Client ID').fill('test.apps.googleusercontent.com')
+  await create.getByLabel('Client secret').fill('not-a-real-secret')
+  await create.getByRole('button', { name: 'Save credential' }).click()
+  const connect = page.getByRole('dialog', { name: 'Connect your account' })
+  await expect(connect.getByRole('link', { name: 'Connect' })).toHaveAttribute('href', /\/connect$/)
+  await shot(page, '19-connect')
+  await connect.getByRole('button', { name: 'Later' }).click()
+  await expect(settings).toContainText('Not connected to an account yet')
+})
